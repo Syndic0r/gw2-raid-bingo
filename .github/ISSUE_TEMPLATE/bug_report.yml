@@ -19,9 +19,9 @@ body:
   - type: input
     id: instance
     attributes:
-      label: Which instance / game
-      description: The wing or encounter, if relevant.
-      placeholder: Wing 1
+      label: Which game / pools
+      description: The game or the pools it draws from, if relevant.
+      placeholder: Wing 1, or a custom pool set
   - type: textarea
     id: extra
     attributes:
