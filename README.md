@@ -5,7 +5,7 @@ pools you choose, and every player gets their own live 5x5 card; mark your squar
 unfolds - in Discord or in the browser, kept in sync - and the first to call **BINGO** wins the round.
 
 - **Add the bot to your server:** https://gw2-raid-bingo.duckdns.org
-- **Play:** https://gw2-raid-bingo.duckdns.org
+- **Play:** https://gw2-raid-bingo.duckdns.org/play/
 
 This repository is the **public source mirror** of the application - the Discord bot, the web server,
 and the game engine - so anyone can read and audit the code. It is published automatically from the
