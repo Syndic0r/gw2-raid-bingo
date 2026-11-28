@@ -49,6 +49,43 @@ type Server struct {
 	// cannot exhaust the server with idle streams.
 	sseMu    sync.Mutex
 	sseCount map[string]int
+
+	// guildsHits limits /api/guilds per user: each call resolves membership for every bot guild,
+	// which can mean one Discord REST call per guild (security audit 2026-11-27).
+	guildsMu   sync.Mutex
+	guildsHits map[string]guildsWindow
+}
+
+type guildsWindow struct {
+	start time.Time
+	count int
+}
+
+// Per user, at most guildsLimit calls of /api/guilds per guildsWindowLen. The page asks once per
+// load, so a person never gets near it.
+const (
+	guildsLimit     = 20
+	guildsWindowLen = time.Minute
+)
+
+// allowGuilds counts one /api/guilds call for the user and reports whether it is within the limit.
+func (s *Server) allowGuilds(userID string, now time.Time) bool {
+	s.guildsMu.Lock()
+	defer s.guildsMu.Unlock()
+	w := s.guildsHits[userID]
+	if now.Sub(w.start) >= guildsWindowLen {
+		w = guildsWindow{start: now}
+	}
+	w.count++
+	s.guildsHits[userID] = w
+	if len(s.guildsHits) > 4096 {
+		for k, v := range s.guildsHits {
+			if now.Sub(v.start) >= guildsWindowLen {
+				delete(s.guildsHits, k)
+			}
+		}
+	}
+	return w.count <= guildsLimit
 }
 
 // maxSSEPerUser caps concurrent event streams per logged-in user. A player
@@ -68,6 +105,7 @@ func NewServer(cfg config.Config, svc *service.Service, hub *events.Hub, bot Bot
 		mux:           http.NewServeMux(),
 		secureCookies: strings.HasPrefix(cfg.BaseURL, "https://"),
 		sseCount:      make(map[string]int),
+		guildsHits:    make(map[string]guildsWindow),
 	}
 	s.routes()
 	return s

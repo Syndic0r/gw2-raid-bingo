@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Syndic0r/gw2-raid-bingo/internal/authz"
 	"github.com/Syndic0r/gw2-raid-bingo/internal/config"
@@ -208,5 +209,46 @@ func TestSSELimiter(t *testing.T) {
 	s.releaseSSE("u1")
 	if !s.acquireSSE("u1") {
 		t.Fatal("acquire after release should succeed")
+	}
+}
+
+func TestGuildsRateLimitedPerUser(t *testing.T) {
+	s := newTestServer(t)
+	now := time.Now()
+	for i := 0; i < guildsLimit; i++ {
+		if !s.allowGuilds("u1", now) {
+			t.Fatalf("call %d refused, want allowed", i+1)
+		}
+	}
+	if s.allowGuilds("u1", now) {
+		t.Fatal("call past the limit allowed")
+	}
+	if !s.allowGuilds("u2", now) {
+		t.Fatal("another user is limited by u1's calls")
+	}
+	if !s.allowGuilds("u1", now.Add(guildsWindowLen)) {
+		t.Fatal("still refused after the window")
+	}
+}
+
+func TestGuildsAnswers429PastTheLimit(t *testing.T) {
+	s := newTestServer(t)
+	token := "tok-guilds"
+	if err := s.store.CreateSession(context.Background(), hashToken(token), "u9", "user", "", 9_999_999_999); err != nil {
+		t.Fatal(err)
+	}
+	var last int
+	for i := 0; i <= guildsLimit; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/guilds", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: token})
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		last = rec.Code
+		if i < guildsLimit && rec.Code != http.StatusOK {
+			t.Fatalf("call %d: status %d, want 200", i+1, rec.Code)
+		}
+	}
+	if last != http.StatusTooManyRequests {
+		t.Fatalf("call past the limit: status %d, want 429", last)
 	}
 }

@@ -2,6 +2,8 @@ package discord
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -20,11 +22,21 @@ import (
 // it expires (one call every few minutes per active user), and /setup clears it.
 type resolver struct {
 	session *discordgo.Session
+	// getMember fetches one member (session.GuildMember; replaced in tests).
+	getMember func(ctx context.Context, guildID, userID string) (*discordgo.Member, error)
 
 	mu      sync.Mutex
 	cache   map[string]cachedGuild
 	members map[string]cachedMember
+	// notMembers remembers "this user is not in that guild" for notMemberTTL. Without it every
+	// /api/guilds call made one Discord REST call per bot guild for a user who is in none of
+	// them, so any Discord account could burn the bot's rate limit (security audit 2026-11-27).
+	notMembers map[string]int64 // key guildID:userID -> expiry (unix seconds)
 }
+
+// ErrNotMember is returned when Discord reports (or the cache remembers) that the user is not a
+// member of the guild.
+var ErrNotMember = errors.New("not a member of this guild")
 
 type cachedGuild struct {
 	ownerID       string
@@ -38,17 +50,35 @@ type cachedMember struct {
 }
 
 func newResolver(s *discordgo.Session) *resolver {
-	return &resolver{
-		session: s,
-		cache:   make(map[string]cachedGuild),
-		members: make(map[string]cachedMember),
+	r := &resolver{
+		session:    s,
+		cache:      make(map[string]cachedGuild),
+		members:    make(map[string]cachedMember),
+		notMembers: make(map[string]int64),
 	}
+	r.getMember = func(ctx context.Context, guildID, userID string) (*discordgo.Member, error) {
+		return s.GuildMember(guildID, userID, discordgo.WithContext(ctx))
+	}
+	return r
 }
 
 const (
 	guildCacheTTL  = 5 * time.Minute
 	memberCacheTTL = 5 * time.Minute
+	notMemberTTL   = time.Minute
 )
+
+// isUnknownMember reports whether Discord answered that the user is not in the guild.
+func isUnknownMember(err error) bool {
+	var re *discordgo.RESTError
+	if !errors.As(err, &re) {
+		return false
+	}
+	if re.Message != nil && re.Message.Code == discordgo.ErrCodeUnknownMember {
+		return true
+	}
+	return re.Response != nil && re.Response.StatusCode == http.StatusNotFound
+}
 
 // Resolve returns the member's authz standing in a guild, from cache when fresh.
 func (r *resolver) Resolve(ctx context.Context, guildID, userID string) (authz.Member, error) {
@@ -60,14 +90,31 @@ func (r *resolver) Resolve(ctx context.Context, guildID, userID string) (authz.M
 		r.mu.Unlock()
 		return c.member, nil
 	}
+	if exp, ok := r.notMembers[key]; ok && exp > now {
+		r.mu.Unlock()
+		return authz.Member{}, ErrNotMember
+	}
 	r.mu.Unlock()
 
 	g, err := r.guildInfo(guildID)
 	if err != nil {
 		return authz.Member{}, err
 	}
-	member, err := r.session.GuildMember(guildID, userID, discordgo.WithContext(ctx))
+	member, err := r.getMember(ctx, guildID, userID)
 	if err != nil {
+		if isUnknownMember(err) {
+			r.mu.Lock()
+			r.notMembers[key] = now + int64(notMemberTTL.Seconds())
+			if len(r.notMembers) > 4096 {
+				for k, exp := range r.notMembers {
+					if exp <= now {
+						delete(r.notMembers, k)
+					}
+				}
+			}
+			r.mu.Unlock()
+			return authz.Member{}, ErrNotMember
+		}
 		return authz.Member{}, err
 	}
 	m := authz.Member{
@@ -131,6 +178,11 @@ func (r *resolver) invalidate(guildID string) {
 	for key := range r.members {
 		if strings.HasPrefix(key, prefix) {
 			delete(r.members, key)
+		}
+	}
+	for key := range r.notMembers {
+		if strings.HasPrefix(key, prefix) {
+			delete(r.notMembers, key)
 		}
 	}
 	r.mu.Unlock()

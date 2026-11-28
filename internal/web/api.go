@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Syndic0r/gw2-raid-bingo/internal/bingo"
 	"github.com/Syndic0r/gw2-raid-bingo/internal/service"
@@ -49,6 +50,11 @@ func (s *Server) handleGuilds(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.currentUser(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	if !s.allowGuilds(sess.UserID, time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "too many requests, try again in a minute")
 		return
 	}
 	// The guild picker is the user's guilds intersected with the guilds the bot
